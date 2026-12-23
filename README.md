@@ -3,7 +3,7 @@
 **4-in-1 All-in-One SDK for Web/SaaS, Games, AI/LLM & APIs**  
 **`<0.2ms` Local RAM + Disk Acceleration • Up to 90% Cloud/AI Bill Cut • Pay-As-You-Earn Routing (97.5% Owner Share)**
 
-👉 **[▶ Live Interactive Demo (Click Here)](https://github.io)**
+👉 **[▶ Live Interactive Demo (Click Here)](https://arnav-chandrani.github.io/turborail-core/demo.html)**
 
 ---
 
