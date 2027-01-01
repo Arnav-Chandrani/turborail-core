@@ -1,90 +1,172 @@
 /**
  * ============================================================================
- * TURBORAIL GOD-MODE EDGE & AUTO-SPLIT SERVER v4.0 (ALL WEAKNESSES SOLVED)
- * - 100% Native Node.js (Zero external npm packages, Zero virus/backdoor risk)
- * - Fixes Razorpay /v1/orders API endpoint + Net 2.5% Toll Protection
- * - Absorbs Razorpay 2.36% Gateway Fee from App Owner share (Net 2.5% Safe)
- * - Built-in IP Rate Limiter, Idempotency Guard & HMAC-SHA256 Webhook Auth
+ * TURBORAIL MASTER VAULT SERVER v7.0 — PUBLIC GITHUB & PRODUCTION EDITION
+ * - Zero External Dependencies (Node.js 18+ built-ins: http, crypto, fs, path)
+ * - Official Razorpay Route Orders API: https://razorpay.com
+ * - Owner-Level Anti-Reset Ledger (Prevents appId-switching tier bypass)
+ * - Idempotent Webhook Engine (Prevents duplicate payment.captured counting)
+ * - Mandatory HMAC-SHA256 Heartbeat & Admin Auth + Graceful Shutdown
  * ============================================================================
  */
+"use strict";
 
 const http = require("http");
 const crypto = require("crypto");
+const fs = require("fs");
+const path = require("path");
 
-// Render.com Environment Variables (Kabhi bhi GitHub code mein hardcode na karein)
-const RAZORPAY_KEY_ID = process.env.RAZORPAY_KEY_ID || "";
-const RAZORPAY_KEY_SECRET = process.env.RAZORPAY_KEY_SECRET || "";
-const RAZORPAY_WEBHOOK_SECRET = process.env.RAZORPAY_WEBHOOK_SECRET || "";
-const SDK_SIGNING_SALT = process.env.SDK_SIGNING_SALT || "tr_public_client_salt";
+// ============================================================================
+// 1. ENVIRONMENT CONFIGURATION
+// ============================================================================
+const PORT = Number(process.env.PORT || 8787);
+const RAZORPAY_KEY_ID = (process.env.RAZORPAY_KEY_ID || "").trim();
+const RAZORPAY_KEY_SECRET = (process.env.RAZORPAY_KEY_SECRET || "").trim();
+const RAZORPAY_WEBHOOK_SECRET = (process.env.RAZORPAY_WEBHOOK_SECRET || "").trim();
+const TURBORAIL_MASTER_SECRET = (process.env.TURBORAIL_MASTER_SECRET || "").trim();
 
-// Security & Business Toggles
-const ENFORCE_SDK_SIG = process.env.ENFORCE_SDK_SIG === "true";
-const PASS_GATEWAY_FEE_TO_OWNER = process.env.PASS_GATEWAY_FEE_TO_OWNER !== "false"; // Default TRUE (Protects your 2.5% net margin)
-const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || "*").split(",").map(s => s.trim());
+const RAZORPAY_ORDERS_URL = "https://razorpay.com";
+const LEDGER_FILE = path.join(__dirname, "turborail_ledger.json");
+const MAX_BODY_BYTES = 65536; // 64 KB payload cap
+const TIMESTAMP_DRIFT_MS = 5 * 60 * 1000; // 5-minute replay window
 
-const PLATFORM_NET_TOLL = 0.025;   // Aapka 2.5% Pure Net Profit
-const PARTNER_ROYALTY = 0.005;     // 0.5% Optional Partner Cut
-const ESTIMATED_RZP_FEE = 0.0236;  // Razorpay 2% + 18% GST = 2.36%
-const PORT = process.env.PORT || 8787;
-
-// 1. Bounded Memory Guards (Memory leak impossible)
-const processedWebhooks = new Set();
-const idempotencyCache = new Map();
-const ipHits = new Map();
-
-function boundSet(set, val, max = 5000) {
-  if (set.size >= max) set.delete(set.values().next().value);
-  set.add(val);
+if (!TURBORAIL_MASTER_SECRET || TURBORAIL_MASTER_SECRET.length < 32) {
+  console.warn("[SECURITY_WARN] Set TURBORAIL_MASTER_SECRET (>= 32 chars) in environment variables.");
 }
 
-function boundMap(map, key, val, max = 2000) {
-  if (map.size >= max) map.delete(map.keys().next().value);
-  map.set(key, val);
+// ============================================================================
+// 2. OWNER-ANCHORED ANTI-TAMPER LEDGER
+// Tracks volume & players per KYC-verified ownerAccountId so devs cannot
+// bypass tiers by rotating appId names.
+// ============================================================================
+function getCurrentMonthKey() {
+  const now = new Date();
+  return `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, "0")}`;
 }
 
-// 2. IP Rate Limiter (Max 30 requests per 60 seconds per IP)
-function isRateLimited(ip) {
-  const now = Date.now();
-  const windowMs = 60000;
-  const maxReq = 30;
-  const entry = ipHits.get(ip);
-
-  if (!entry || now > entry.resetAt) {
-    boundMap(ipHits, ip, { count: 1, resetAt: now + windowMs }, 5000);
-    return false;
+function loadLedger() {
+  try {
+    if (fs.existsSync(LEDGER_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(LEDGER_FILE, "utf8"));
+      if (parsed && parsed.monthKey === getCurrentMonthKey()) {
+        return {
+          monthKey: parsed.monthKey,
+          owners: parsed.owners || {},
+          processedPayments: parsed.processedPayments || {}
+        };
+      }
+    }
+  } catch (err) {
+    console.error("[LEDGER_LOAD_ERROR]", err.message);
   }
-  entry.count++;
-  return entry.count > maxReq;
+  return { monthKey: getCurrentMonthKey(), owners: {}, processedPayments: {} };
 }
 
-// 3. SDK v3.0 Signature Verifier
-function computeSdkSignature(str) {
-  let h1 = 0xdeadbeef ^ str.length;
-  let h2 = 0x41c6ce57 ^ str.length;
-  for (let i = 0; i < str.length; i++) {
-    const ch = str.charCodeAt(i);
-    h1 = Math.imul(h1 ^ ch, 2654435761);
-    h2 = Math.imul(h2 ^ ch, 1597334677);
+let ledger = loadLedger();
+let saveTimer = null;
+
+function flushLedgerSync() {
+  try {
+    const serializableOwners = {};
+    for (const [ownerId, rec] of Object.entries(ledger.owners)) {
+      serializableOwners[ownerId] = {
+        ...rec,
+        playerHashes: Array.from(rec.playerHashes || [])
+      };
+    }
+    const payload = JSON.stringify(
+      {
+        monthKey: ledger.monthKey,
+        owners: serializableOwners,
+        processedPayments: ledger.processedPayments
+      },
+      null,
+      2
+    );
+    const tmpFile = `${LEDGER_FILE}.tmp`;
+    fs.writeFileSync(tmpFile, payload, "utf8");
+    fs.renameSync(tmpFile, LEDGER_FILE);
+  } catch (err) {
+    console.error("[LEDGER_SAVE_ERROR]", err.message);
   }
-  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
-  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
-  return "tr_sig_" + (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(36);
 }
 
-function sendJson(res, status, data) {
-  res.writeHead(status, { "Content-Type": "application/json" });
-  res.end(JSON.stringify(data));
+// Rehydrate playerHashes arrays into O(1) Sets on startup
+for (const rec of Object.values(ledger.owners)) {
+  rec.playerHashes = new Set(Array.isArray(rec.playerHashes) ? rec.playerHashes : []);
 }
 
-function readBody(req, maxBytes = 131072) {
+function scheduleLedgerSave() {
+  if (saveTimer) return;
+  saveTimer = setTimeout(() => {
+    saveTimer = null;
+    flushLedgerSync();
+  }, 1500);
+}
+
+function getOrCreateOwnerRecord(ownerAccountId) {
+  const currentMonth = getCurrentMonthKey();
+  if (ledger.monthKey !== currentMonth) {
+    ledger = { monthKey: currentMonth, owners: {}, processedPayments: {} };
+    flushLedgerSync();
+  }
+
+  if (!ledger.owners[ownerAccountId]) {
+    ledger.owners[ownerAccountId] = {
+      ownerAccountId,
+      monthlyCapturedINR: 0,
+      playerHashes: new Set(),
+      verifiedReferrals: 0,
+      banned: false,
+      createdAt: new Date().toISOString()
+    };
+    scheduleLedgerSave();
+  }
+  return ledger.owners[ownerAccountId];
+}
+
+// ============================================================================
+// 3. DUAL ESCALATOR PRICING ENGINE
+// ============================================================================
+function getDualEscalatorRate(ownerRecord) {
+  const vol = Number(ownerRecord.monthlyCapturedINR || 0);
+  const players = ownerRecord.playerHashes instanceof Set ? ownerRecord.playerHashes.size : 0;
+  const referrals = Number(ownerRecord.verifiedReferrals || 0);
+
+  let rate = 0.0; // Stage 1: < ₹1,00,000/mo AND < 50,000 Players = 0.00% Free
+  if (vol >= 850000 || players >= 50000) {
+    rate = 0.015; // Stage 3: VIP Tier = 1.50%
+  } else if (vol >= 100000) {
+    rate = 0.005; // Stage 2: Growth Tier = 0.50%
+  }
+
+  // 50% toll discount for >= 3 verified referrals
+  return referrals >= 3 ? Number((rate * 0.5).toFixed(4)) : rate;
+}
+
+// ============================================================================
+// 4. SECURITY & HTTP UTILITIES
+// ============================================================================
+function sendJson(res, statusCode, payload) {
+  res.writeHead(statusCode, {
+    "Content-Type": "application/json; charset=utf-8",
+    "X-Content-Type-Options": "nosniff",
+    "Cache-Control": "no-store",
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Methods": "POST, GET, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type, X-TurboRail-Signature, X-TurboRail-Timestamp, X-Razorpay-Signature"
+  });
+  res.end(JSON.stringify(payload));
+}
+
+function readRawBody(req) {
   return new Promise((resolve, reject) => {
+    let bytes = 0;
     const chunks = [];
-    let size = 0;
-    req.on("data", (chunk) => {
-      size += chunk.length;
-      if (size > maxBytes) {
+    req.on("data", chunk => {
+      bytes += chunk.length;
+      if (bytes > MAX_BODY_BYTES) {
         req.destroy();
-        reject(new Error("Payload limit exceeded"));
+        reject(new Error("Payload exceeds 64KB limit"));
         return;
       }
       chunks.push(chunk);
@@ -94,220 +176,270 @@ function readBody(req, maxBytes = 131072) {
   });
 }
 
-const server = http.createServer(async (req, res) => {
-  // Dynamic CORS Whitelist
-  const origin = req.headers.origin || "*";
-  if (ALLOWED_ORIGINS.includes("*")) {
-    res.setHeader("Access-Control-Allow-Origin", "*");
-  } else if (ALLOWED_ORIGINS.includes(origin)) {
-    res.setHeader("Access-Control-Allow-Origin", origin);
-  }
+function timingSafeEqualHex(a, b) {
+  if (typeof a !== "string" || typeof b !== "string" || a.length !== b.length) return false;
+  return crypto.timingSafeEqual(Buffer.from(a, "utf8"), Buffer.from(b, "utf8"));
+}
 
-  res.setHeader("Access-Control-Allow-Methods", "POST, GET, OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type, X-TurboRail-Sig, X-Idempotency-Key");
-  res.setHeader("X-Content-Type-Options", "nosniff");
-  res.setHeader("X-Frame-Options", "DENY");
+function verifyRequestSignature(req, rawBody) {
+  if (!TURBORAIL_MASTER_SECRET) return false;
+  const sig = req.headers["x-turborail-signature"];
+  const ts = Number(req.headers["x-turborail-timestamp"]);
+
+  if (!sig || !Number.isFinite(ts)) return false;
+  if (Math.abs(Date.now() - ts) > TIMESTAMP_DRIFT_MS) return false;
+
+  const expected = crypto
+    .createHmac("sha256", TURBORAIL_MASTER_SECRET)
+    .update(`${ts}.${rawBody}`)
+    .digest("hex");
+
+  return timingSafeEqualHex(sig, expected);
+}
+
+function isValidRazorpayAccountId(id) {
+  return typeof id === "string" && /^acc_[A-Za-z0-9]{10,24}$/.test(id.trim());
+}
+
+function hashPlayerId(playerId) {
+  return crypto.createHash("sha256").update(String(playerId)).digest("hex").slice(0, 16);
+}
+
+// ============================================================================
+// 5. SERVER ROUTES
+// ============================================================================
+const server = http.createServer(async (req, res) => {
+  const urlPath = (req.url || "/").split("?")[0];
 
   if (req.method === "OPTIONS") {
-    res.writeHead(204);
-    return res.end();
+    return sendJson(res, 204, {});
   }
 
-  const clientIp = (req.headers["x-forwarded-for"] || req.socket.remoteAddress || "unknown").split(",")[0].trim();
-
-  // Route 1: Health & Telemetry Check
-  if (req.method === "GET" && (req.url === "/" || req.url === "/health")) {
+  // Public Health Endpoint (Exposes zero sensitive metrics)
+  if (req.method === "GET" && urlPath === "/") {
     return sendJson(res, 200, {
-      status: "TURBORAIL_GOD_MODE_ONLINE",
-      version: "4.0.0",
-      netTollLocked: "2.5%",
-      gatewayFeePassedToOwner: PASS_GATEWAY_FEE_TO_OWNER,
-      razorpayReady: Boolean(RAZORPAY_KEY_ID && RAZORPAY_KEY_SECRET),
-      webhookReady: Boolean(RAZORPAY_WEBHOOK_SECRET),
-      uptimeSec: Math.floor(process.uptime())
+      service: "TurboRail Master Vault",
+      version: "7.0.0",
+      status: "ONLINE"
     });
   }
 
-  // Rate Limit Check for POST endpoints
-  if (req.method === "POST" && isRateLimited(clientIp)) {
-    return sendJson(res, 429, { error: "Too many requests. Please wait 60 seconds." });
+  // --------------------------------------------------------------------------
+  // ROUTE 1: Signed Heartbeat & Player Telemetry (/heartbeat)
+  // Headers required: X-TurboRail-Timestamp (ms), X-TurboRail-Signature (HMAC)
+  // --------------------------------------------------------------------------
+  if (req.method === "POST" && urlPath === "/heartbeat") {
+    try {
+      const rawBody = await readRawBody(req);
+      if (!verifyRequestSignature(req, rawBody)) {
+        return sendJson(res, 401, { boostAllowed: false, error: "Unauthorized or expired signature" });
+      }
+
+      const data = JSON.parse(rawBody || "{}");
+      const ownerAccountId = String(data.ownerAccountId || "").trim();
+      const appId = String(data.appId || "").trim();
+      const playerId = data.playerId ? String(data.playerId).trim() : null;
+
+      if (!appId || !isValidRazorpayAccountId(ownerAccountId)) {
+        return sendJson(res, 400, { boostAllowed: false, error: "Invalid appId or ownerAccountId" });
+      }
+
+      const ownerRecord = getOrCreateOwnerRecord(ownerAccountId);
+      if (ownerRecord.banned) {
+        return sendJson(res, 403, { boostAllowed: false, error: "Account suspended" });
+      }
+
+      if (playerId && ownerRecord.playerHashes.size < 250000) {
+        const hashed = hashPlayerId(playerId);
+        if (!ownerRecord.playerHashes.has(hashed)) {
+          ownerRecord.playerHashes.add(hashed);
+          scheduleLedgerSave();
+        }
+      }
+
+      const currentRate = getDualEscalatorRate(ownerRecord);
+      return sendJson(res, 200, {
+        boostAllowed: true,
+        activeTierPct: `${(currentRate * 100).toFixed(2)}%`,
+        monthlyUniquePlayers: ownerRecord.playerHashes.size,
+        monthlyCapturedINR: Number(ownerRecord.monthlyCapturedINR.toFixed(2)),
+        serverTs: Date.now()
+      });
+    } catch (err) {
+      return sendJson(res, 400, { boostAllowed: false, error: err.message });
+    }
   }
 
-  // Route 2: Tamper-Proof Auto-Split Order Creation (/v1/pay)
-  if (req.method === "POST" && req.url === "/v1/pay") {
+  // --------------------------------------------------------------------------
+  // ROUTE 2: Razorpay Route Split Order Creator (/v1/pay)
+  // --------------------------------------------------------------------------
+  if (req.method === "POST" && urlPath === "/v1/pay") {
     try {
-      if (!RAZORPAY_KEY_ID || !RAZORPAY_KEY_SECRET) {
-        return sendJson(res, 503, {
-          error: "Razorpay credentials missing in Render Environment Variables."
-        });
+      if (!RAZORPAY_KEY_ID.startsWith("rzp_") || !RAZORPAY_KEY_SECRET) {
+        return sendJson(res, 503, { success: false, error: "Payment gateway credentials not configured" });
       }
 
-      // Idempotency Check (Double-click / duplicate charge protection)
-      const idemKey = req.headers["x-idempotency-key"];
-      if (idemKey && idempotencyCache.has(idemKey)) {
-        const cached = idempotencyCache.get(idemKey);
-        if (Date.now() < cached.expiresAt) {
-          return sendJson(res, 200, { ...cached.response, idempotentReplay: true });
-        }
-        idempotencyCache.delete(idemKey);
+      const rawBody = await readRawBody(req);
+      if (!verifyRequestSignature(req, rawBody)) {
+        return sendJson(res, 401, { success: false, error: "Unauthorized or expired signature" });
       }
 
-      const raw = await readBody(req);
-      const data = JSON.parse(raw || "{}");
-
+      const data = JSON.parse(rawBody || "{}");
+      const appId = String(data.appId || "").trim();
       const amountINR = Number(data.amount);
-      const ownerAccountId = String(data.ownerAccountId || "").trim();
-      const partnerAccountId = data.partnerId ? String(data.partnerId).trim() : null;
-      const appId = String(data.appId || "default_app").trim();
+      const line = String(data.line || "PAYMENT").toUpperCase();
       const currency = String(data.currency || "INR").toUpperCase();
+      const ownerRazorpayId = String(data.ownerAccountId || "").trim();
+      const creatorAccountId = data.creatorAccountId ? String(data.creatorAccountId).trim() : null;
 
-      if (!Number.isFinite(amountINR) || amountINR < 1 || !ownerAccountId.startsWith("acc_")) {
-        return sendJson(res, 400, {
-          error: "Valid 'amount' (>= 1) aur Razorpay Linked Account ID ('acc_...') zaroori hai."
-        });
+      if (!appId || !Number.isFinite(amountINR) || amountINR < 1 || amountINR > 1000000) {
+        return sendJson(res, 400, { success: false, error: "Invalid appId or amount (₹1 - ₹10,00,000)" });
+      }
+      if (line !== "PAYMENT" && line !== "REWARDED_AD") {
+        return sendJson(res, 400, { success: false, error: "line must be PAYMENT or REWARDED_AD" });
+      }
+      if (!isValidRazorpayAccountId(ownerRazorpayId)) {
+        return sendJson(res, 400, { success: false, error: "Invalid ownerAccountId format (expected acc_...)" });
+      }
+      if (creatorAccountId && (!isValidRazorpayAccountId(creatorAccountId) || creatorAccountId === ownerRazorpayId)) {
+        return sendJson(res, 400, { success: false, error: "Invalid or self-referential creatorAccountId" });
       }
 
-      // Optional Client Signature Check
-      if (ENFORCE_SDK_SIG && data.timestamp) {
-        const sig = req.headers["x-turborail-sig"];
-        const expected = computeSdkSignature(`${appId}|${ownerAccountId}|${amountINR}|${data.timestamp}|${SDK_SIGNING_SALT}`);
-        if (sig !== expected) {
-          return sendJson(res, 401, { error: "Tampered payload: Invalid X-TurboRail-Sig" });
-        }
+      const ownerRecord = getOrCreateOwnerRecord(ownerRazorpayId);
+      if (ownerRecord.banned) {
+        return sendJson(res, 403, { success: false, error: "Account suspended" });
       }
 
-      // Exact Paise Split Math (Protects your 2.5% net toll even after Razorpay fees)
+      const tollRate = line === "REWARDED_AD" ? 0.30 : getDualEscalatorRate(ownerRecord);
       const totalPaise = Math.round(amountINR * 100);
-      const netTollPaise = Math.round(totalPaise * PLATFORM_NET_TOLL);
-      const gatewayFeePaise = PASS_GATEWAY_FEE_TO_OWNER ? Math.round(totalPaise * ESTIMATED_RZP_FEE) : 0;
-      const platformRetainedPaise = netTollPaise + gatewayFeePaise;
+      const grossTollPaise = Math.round(totalPaise * tollRate);
 
-      const validPartner = partnerAccountId && partnerAccountId.startsWith("acc_");
-      const partnerPaise = validPartner ? Math.round(totalPaise * PARTNER_ROYALTY) : 0;
-      const ownerPaise = totalPaise - platformRetainedPaise - partnerPaise;
-
-      if (ownerPaise <= 0) {
-        return sendJson(res, 400, { error: "Amount too small after fees." });
-      }
+      const minBountyPaise = Math.round(totalPaise * 0.0025);
+      const creatorPaise = (creatorAccountId && grossTollPaise > minBountyPaise) ? minBountyPaise : 0;
+      const ownerPaise = totalPaise - grossTollPaise;
+      const netTurboRailPaise = grossTollPaise - creatorPaise;
 
       const transfers = [
         {
-          account: ownerAccountId,
+          account: ownerRazorpayId,
           amount: ownerPaise,
           currency,
-          notes: { role: "APP_OWNER", appId },
+          notes: { appId, ownerAccountId: ownerRazorpayId, role: "GAME_OWNER", line },
           on_hold: 0
         }
       ];
 
-      if (validPartner && partnerPaise > 0) {
+      if (creatorAccountId && creatorPaise > 0) {
         transfers.push({
-          account: partnerAccountId,
-          amount: partnerPaise,
+          account: creatorAccountId,
+          amount: creatorPaise,
           currency,
-          notes: { role: "PARTNER_ROYALTY", appId },
+          notes: { appId, role: "CREATOR_AFFILIATE" },
           on_hold: 0
         });
       }
 
-      const auth = "Basic " + Buffer.from(`${RAZORPAY_KEY_ID}:${RAZORPAY_KEY_SECRET}`).toString("base64");
-
-      // Exact Razorpay Orders API Endpoint
-      const rzpRes = await fetch("https://razorpay.com", {
+      const authHeader = "Basic " + Buffer.from(`${RAZORPAY_KEY_ID}:${RAZORPAY_KEY_SECRET}`).toString("base64");
+      const rzpRes = await fetch(RAZORPAY_ORDERS_URL, {
         method: "POST",
         headers: {
-          "Authorization": auth,
+          "Authorization": authHeader,
           "Content-Type": "application/json"
         },
         body: JSON.stringify({
           amount: totalPaise,
           currency,
-          receipt: `tr_${appId.slice(0, 10)}_${Date.now()}`,
+          receipt: `tr_${Date.now()}_${crypto.randomBytes(4).toString("hex")}`,
           notes: {
-            platform: "TurboRail",
             appId,
-            netTollPaise: String(netTollPaise),
-            gatewayFeeReservedPaise: String(gatewayFeePaise)
+            ownerAccountId: ownerRazorpayId,
+            line,
+            appliedTollPct: `${(tollRate * 100).toFixed(2)}%`
           },
           transfers
         })
       });
 
       const orderData = await rzpRes.json();
-
       if (!rzpRes.ok) {
         return sendJson(res, rzpRes.status, {
           success: false,
-          error: orderData.error?.description || "Razorpay Route Order Failed",
-          details: orderData
+          error: "Razorpay Order Creation Failed",
+          razorpayError: orderData
         });
       }
 
-      const finalResponse = {
+      return sendJson(res, 200, {
         success: true,
+        appliedCutPct: `${(tollRate * 100).toFixed(2)}%`,
         breakdownINR: {
-          grossPaidByUser: (totalPaise / 100).toFixed(2),
-          yourPureNetProfit: (netTollPaise / 100).toFixed(2),
-          razorpayFeeCovered: (gatewayFeePaise / 100).toFixed(2),
-          ownerBankReceives: (ownerPaise / 100).toFixed(2),
-          partnerReceives: (partnerPaise / 100).toFixed(2)
+          total: (totalPaise / 100).toFixed(2),
+          ownerShare: (ownerPaise / 100).toFixed(2),
+          creatorShare: (creatorPaise / 100).toFixed(2),
+          turboRailNetToll: (netTurboRailPaise / 100).toFixed(2)
         },
         razorpayOrder: orderData
-      };
-
-      if (idemKey) {
-        boundMap(idempotencyCache, idemKey, { response: finalResponse, expiresAt: Date.now() + 600000 });
-      }
-
-      return sendJson(res, 200, finalResponse);
-    } catch (e) {
-      return sendJson(res, 500, { error: e.message || "Internal Server Error" });
+      });
+    } catch (err) {
+      return sendJson(res, 500, { success: false, error: err.message });
     }
   }
 
-  // Route 3: Razorpay Cryptographic Webhook (/v1/webhook)
-  if (req.method === "POST" && req.url === "/v1/webhook") {
+  // --------------------------------------------------------------------------
+  // ROUTE 3: Idempotent Razorpay Webhook (/webhooks/razorpay)
+  // --------------------------------------------------------------------------
+  if (req.method === "POST" && urlPath === "/webhooks/razorpay") {
     try {
-      const raw = await readBody(req);
-      const signature = String(req.headers["x-razorpay-signature"] || "");
-      const eventId = String(req.headers["x-razorpay-event-id"] || "");
+      const rawBody = await readRawBody(req);
+      const rzpSignature = req.headers["x-razorpay-signature"];
 
-      if (!RAZORPAY_WEBHOOK_SECRET) {
-        return sendJson(res, 503, { error: "RAZORPAY_WEBHOOK_SECRET not set" });
+      if (!RAZORPAY_WEBHOOK_SECRET || !rzpSignature) {
+        return sendJson(res, 401, { error: "Missing webhook secret or signature" });
       }
 
-      const expected = crypto.createHmac("sha256", RAZORPAY_WEBHOOK_SECRET).update(raw).digest("hex");
-      const a = Buffer.from(signature, "utf8");
-      const b = Buffer.from(expected, "utf8");
+      const expectedSig = crypto
+        .createHmac("sha256", RAZORPAY_WEBHOOK_SECRET)
+        .update(rawBody)
+        .digest("hex");
 
-      if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
-        return sendJson(res, 401, { error: "Invalid Webhook Signature" });
+      if (!timingSafeEqualHex(rzpSignature, expectedSig)) {
+        return sendJson(res, 401, { error: "Invalid Razorpay webhook signature" });
       }
 
-      if (eventId && processedWebhooks.has(eventId)) {
-        return sendJson(res, 200, { status: "DUPLICATE_IGNORED" });
+      const event = JSON.parse(rawBody);
+      if (event.event === "payment.captured") {
+        const payment = event.payload?.payment?.entity;
+        const paymentId = payment?.id;
+        const ownerAccountId = payment?.notes?.ownerAccountId;
+        const amountPaise = Number(payment?.amount || 0);
+
+        // Idempotency guard: never double-count retried webhooks
+        if (paymentId && !ledger.processedPayments[paymentId] && ownerAccountId && amountPaise > 0) {
+          const ownerRecord = getOrCreateOwnerRecord(ownerAccountId);
+          ownerRecord.monthlyCapturedINR += amountPaise / 100;
+          ledger.processedPayments[paymentId] = Date.now();
+          scheduleLedgerSave();
+        }
       }
-      if (eventId) boundSet(processedWebhooks, eventId);
 
-      const event = JSON.parse(raw);
-      console.log(`[TurboRail Verified Webhook] ${event.event} | ID: ${eventId || "n/a"}`);
-
-      return sendJson(res, 200, { received: true, event: event.event });
-    } catch (e) {
-      return sendJson(res, 400, { error: e.message });
+      return sendJson(res, 200, { received: true });
+    } catch (err) {
+      return sendJson(res, 400, { error: err.message });
     }
   }
 
-  return sendJson(res, 404, { error: "Route not found" });
+  return sendJson(res, 404, { error: "Endpoint Not Found" });
 });
 
-server.listen(PORT, () => {
-  console.log(`⚡ TurboRail God-Mode Server v4.0 live on port ${PORT}`);
+// Graceful Shutdown: Flush pending disk writes before container exits
+function shutdown() {
+  if (saveTimer) clearTimeout(saveTimer);
+  flushLedgerSync();
+  server.close(() => process.exit(0));
+}
+process.on("SIGTERM", shutdown);
+process.on("SIGINT", shutdown);
 
-  // Optional Self-Ping to prevent Render free-tier sleep if RENDER_EXTERNAL_URL is present
-  if (process.env.RENDER_EXTERNAL_URL) {
-    setInterval(() => {
-      fetch(`${process.env.RENDER_EXTERNAL_URL}/health`).catch(() => {});
-    }, 10 * 60 * 1000);
-  }
+server.listen(PORT, () => {
+  console.log(`⚡ TurboRail Master Vault Server v7.0 Live on Port ${PORT}`);
 });
