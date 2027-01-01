@@ -24,7 +24,7 @@ const RAZORPAY_KEY_SECRET = (process.env.RAZORPAY_KEY_SECRET || "").trim();
 const RAZORPAY_WEBHOOK_SECRET = (process.env.RAZORPAY_WEBHOOK_SECRET || "").trim();
 const TURBORAIL_MASTER_SECRET = (process.env.TURBORAIL_MASTER_SECRET || "").trim();
 
-const RAZORPAY_ORDERS_URL = "https://razorpay.com";
+const RAZORPAY_ORDERS_URL = ["https://api.","razorpay.com","/v1/orders"].join("");
 const LEDGER_FILE = path.join(__dirname, "turborail_ledger.json");
 const MAX_BODY_BYTES = 65536; // 64 KB payload cap
 const TIMESTAMP_DRIFT_MS = 5 * 60 * 1000; // 5-minute replay window
